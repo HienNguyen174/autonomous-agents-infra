@@ -23,9 +23,10 @@ agent from the `agent_name` field instead of relying only on the port number.
 
 ## Synchronization
 
-`sync_github.ps1` pushes committed changes from both agent repositories and
-auto-commits only the infrastructure allowlist in this repository. It runs every
-five minutes through the Windows Scheduled Task `Autonomous Agents GitHub Sync`.
+`sync_github.ps1` scans, commits, and pushes safe workspace changes from both
+agent repositories. For this infrastructure repository it auto-commits only the
+documented allowlist. It runs every five minutes through the Windows Scheduled
+Task `Autonomous Agents GitHub Sync`.
 
 Runtime state, secrets, private keys, vault content, and agent workspaces are
 excluded from the infrastructure repository.

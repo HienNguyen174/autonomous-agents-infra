@@ -85,6 +85,25 @@ try {
         if (-not (Test-Path -LiteralPath (Join-Path $path ".git"))) {
             continue
         }
+        git -C $path add -A 2>&1 | ForEach-Object { Write-SyncLog "$repo $_" }
+        $staged = @(git -C $path diff --cached --name-only)
+        $blocked = @(
+            $staged | Where-Object {
+                $_ -match '(^|/)(\.env(\.|$)|\.git-credentials|\.netrc|secrets|wallets)(/|$)' -or
+                $_ -match '(^|/)(id|keypair[^/]*)\.json$' -or
+                $_ -match '\.(key|pem)$'
+            }
+        )
+        if ($blocked.Count -gt 0) {
+            git -C $path reset 2>&1 | ForEach-Object { Write-SyncLog "$repo $_" }
+            Write-SyncLog "Commit blocked for $repo by a protected path."
+        }
+        elseif ($staged.Count -gt 0) {
+            git -C $path commit -m ("chore: sync agent workspace {0}" -f (Get-Date).ToString("yyyy-MM-dd HH:mm"))
+            if ($LASTEXITCODE -eq 0) {
+                Write-SyncLog "Committed changes for $repo."
+            }
+        }
         $ahead = [int](git -C $path rev-list --count origin/master..HEAD 2>$null)
         if ($ahead -gt 0) {
             git -C $path push origin HEAD:master 2>&1 | ForEach-Object { Write-SyncLog "$repo $_" }
