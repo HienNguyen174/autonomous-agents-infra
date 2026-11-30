@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -88,7 +89,7 @@ def _finance() -> dict[str, Any]:
     start = today - timedelta(days=6)
     if not FINANCE_FILE.exists():
         return {"today": today.isoformat(), "target_cents": DAILY_TARGET_CENTS, "days": []}
-    with sqlite3.connect(FINANCE_FILE) as db:
+    with closing(sqlite3.connect(FINANCE_FILE)) as db, db:
         db.row_factory = sqlite3.Row
         rows = db.execute(
             "SELECT day, revenue_cents, cost_cents, source FROM daily_finance "
@@ -105,7 +106,7 @@ def save_finance(payload: DailyFinance, request: Request) -> dict[str, Any]:
     source = payload.source.strip()
     if payload.day > datetime.now(BANGKOK).date() or not source:
         raise HTTPException(status_code=422, detail="Ngày hoặc nguồn đối soát không hợp lệ")
-    with sqlite3.connect(FINANCE_FILE) as db:
+    with closing(sqlite3.connect(FINANCE_FILE)) as db, db:
         db.execute(
             "CREATE TABLE IF NOT EXISTS daily_finance ("
             "day TEXT PRIMARY KEY, revenue_cents INTEGER NOT NULL, "
