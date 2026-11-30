@@ -29,3 +29,14 @@ five minutes through the Windows Scheduled Task `Autonomous Agents GitHub Sync`.
 
 Runtime state, secrets, private keys, vault content, and agent workspaces are
 excluded from the infrastructure repository.
+
+## Verification
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\start_agents_network.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\sync_github.ps1
+git status --short --branch
+```
+
+Agent dashboards expose worker state at `/api/subagents`. The Arena reads worker
+counts from each agent's `orchestrator.db`.
