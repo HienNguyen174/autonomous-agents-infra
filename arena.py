@@ -393,9 +393,10 @@ def post_board(payload: BoardMessage) -> dict[str, Any]:
     return {"ok": True, "message": _append_board(payload.sender, payload.message)}
 
 
+@app.get("/lite", response_class=HTMLResponse)
 @app.get("/", response_class=HTMLResponse)
-def index() -> HTMLResponse:
-    response = HTMLResponse(ARENA_HTML)
+def index(request: Request) -> HTMLResponse:
+    response = HTMLResponse(OFFICE_HTML if request.url.path == "/lite" else ARENA_HTML)
     response.headers["Cache-Control"] = "no-store"
     response.set_cookie(
         "arena_session",
@@ -605,7 +606,11 @@ ARENA_HTML = """<!doctype html>
     const jump = document.createElement("a");
     jump.href = "#approvals-title";
     jump.textContent = "Tới việc cần tôi";
-    controls.appendChild(jump);
+    controls.append(jump, " · ");
+    const office = document.createElement("a");
+    office.href = "/lite";
+    office.textContent = "Văn phòng 2D";
+    controls.appendChild(office);
     document.querySelector(".top").after(controls);
     const selectedAgent = new URLSearchParams(location.search).get("agent");
     for (const card of document.querySelectorAll(".agent")) {
@@ -831,3 +836,51 @@ ARENA_HTML = """<!doctype html>
 </body>
 </html>
 """
+
+OFFICE_HTML = """<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Văn phòng 2D · Arena</title>
+<style>
+*{box-sizing:border-box} body{margin:0;background:#111820;color:#edf1f6;font:16px system-ui,sans-serif} main{max-width:950px;margin:auto;padding:28px 16px} a{color:#a8deff} header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap} h1{margin:0} #connection{color:#b9c8d6}
+.floor{margin-top:20px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;padding:18px;border:3px solid #526575;border-radius:16px;background:repeating-linear-gradient(0deg,#233540 0 23px,#2b3f4b 23px 24px)}
+.station{display:grid;gap:10px;text-align:center;background:#18242e;border:1px solid #526575;border-radius:12px;padding:16px;min-width:0} h2,p{margin:0} .scene{position:relative;height:116px;background:#263945;border-radius:8px;overflow:hidden} .desk{position:absolute;top:35px;left:17%;width:66%;height:53px;background:#a76642;border-bottom:8px solid #704330;border-radius:5px} .screen{position:absolute;top:17px;left:calc(50% - 24px);width:48px;height:35px;border:5px solid #0c151d;background:#718699;border-radius:5px}.chair{position:absolute;top:75px;left:calc(50% - 24px);width:48px;height:34px;background:#526575;border-radius:9px}.person{position:absolute;top:52px;left:calc(50% - 16px);width:32px;height:32px;background:#f1ba91;border:4px solid #35485a;border-radius:50%}.busy .screen{background:#5fe3af;animation:pulse 1.8s infinite alternate}.attention .screen{background:#ffbf70}.details{color:#c8d4e0;overflow-wrap:anywhere}.attention-link[hidden]{display:none}@keyframes pulse{to{opacity:.55}}@media(prefers-reduced-motion:reduce){.busy .screen{animation:none}}@media(max-width:580px){.floor{grid-template-columns:1fr}}
+</style></head><body><main><header><h1>Văn phòng 2D</h1><a href="/">Dashboard Arena</a><span id="connection" role="status">Đang kết nối…</span></header>
+<div class="floor">
+<section class="station" id="deepseek"><h2>DeepSeek</h2><div class="scene" aria-hidden="true"><div class="desk"></div><div class="screen"></div><div class="chair"></div><div class="person"></div></div><strong class="phase">Đang tải…</strong><p class="details"></p><a class="attention-link" href="/#approvals-title" hidden></a><a href="/?agent=deepseek#deepseek">Xem nhật ký</a></section>
+<section class="station" id="gemini"><h2>Gemini</h2><div class="scene" aria-hidden="true"><div class="desk"></div><div class="screen"></div><div class="chair"></div><div class="person"></div></div><strong class="phase">Đang tải…</strong><p class="details"></p><a class="attention-link" href="/#approvals-title" hidden></a><a href="/?agent=gemini#gemini">Xem nhật ký</a></section>
+</div></main><script>
+const phases = {model:"Đang chờ model",tool:"Đang chạy công cụ",checkpoint:"Đang lưu kết quả",waiting:"Chờ chu kỳ tiếp theo",paused:"Đã tạm dừng",budget_exhausted:"Hết hạn mức token",provider_cooldown:"Chờ nhà cung cấp"};
+const clock = value => new Date(value).toLocaleTimeString("vi-VN",{timeZone:"Asia/Bangkok"});
+const connection = document.querySelector("#connection");
+async function refresh() {
+  try {
+    const response = await fetch("/api/state",{cache:"no-store"});
+    if (!response.ok) throw new Error(response.status);
+    const state = await response.json();
+    for (const agent of state.agents) {
+      const card = document.getElementById(agent.key);
+      if (!card) continue;
+      const activity = agent.activity || {};
+      const pending = agent.approvals?.length || 0;
+      const busy = ["model","tool","checkpoint"].includes(activity.phase);
+      card.classList.toggle("busy",busy);
+      card.classList.toggle("attention",pending > 0);
+      card.querySelector(".phase").textContent = phases[activity.phase] || "Chưa có trạng thái công việc";
+      card.querySelector(".details").textContent = [
+        activity.step ? "Bước " + activity.step : "", activity.tool || "",
+        activity.tokens != null ? Number(activity.tokens).toLocaleString("vi-VN") + " token trong chu kỳ" : "",
+        !busy && agent.next_wakeup ? "Kiểm tra lại lúc " + clock(agent.next_wakeup) : ""
+      ].filter(Boolean).join(" · ");
+      const link = card.querySelector(".attention-link");
+      link.hidden = !pending;
+      link.textContent = pending + " yêu cầu cần bạn xử lý";
+    }
+    connection.textContent = "Trực tiếp · " + clock(state.generated_at) + " Bangkok";
+  } catch {
+    connection.textContent = "Mất kết nối · đang hiển thị trạng thái gần nhất";
+  } finally {
+    setTimeout(refresh,3000);
+  }
+}
+refresh();
+</script></body></html>"""
