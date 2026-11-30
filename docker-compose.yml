@@ -1,0 +1,113 @@
+services:
+  arena:
+    build:
+      context: .
+      dockerfile: arena.Dockerfile
+    image: autonomous-agents-arena:latest
+    container_name: autonomous-arena
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./deepseek/workspace:/data/deepseek:ro
+      - ./gemini/workspace:/data/gemini:ro
+      - ./arena-data:/app/data
+    cpus: "0.5"
+    mem_limit: "256m"
+    read_only: true
+    tmpfs:
+      - /tmp
+    secrets:
+      - arena_access
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  agent-deepseek:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: autonomous-agent-base:latest
+    container_name: agent-deepseek
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8081:8080"
+    volumes:
+      - ./deepseek/workspace:/workspace
+      - ./vault:/workspace/vault:ro
+    env_file:
+      - ./deepseek/workspace/.env
+    cpus: "2.0"
+    mem_limit: "4g"
+    shm_size: "1g"
+    init: true
+    secrets:
+      - source: deepseek_dashboard
+        target: dashboard_token
+      - source: deepseek_backup_key
+        target: backup_key
+      - source: arena_access
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  agent-gemini:
+    image: autonomous-agent-base:latest
+    pull_policy: never
+    container_name: agent-gemini
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8082:8080"
+    volumes:
+      - ./gemini/workspace:/workspace
+      - ./vault:/workspace/vault:ro
+    env_file:
+      - ./gemini/workspace/.env
+    cpus: "2.0"
+    mem_limit: "4g"
+    shm_size: "1g"
+    init: true
+    secrets:
+      - source: gemini_dashboard
+        target: dashboard_token
+      - source: gemini_backup_key
+        target: backup_key
+      - source: arena_access
+    depends_on:
+      - agent-deepseek
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+secrets:
+  arena_access:
+    file: ./security/arena_access.token
+  deepseek_dashboard:
+    file: ./security/deepseek_dashboard.token
+  gemini_dashboard:
+    file: ./security/gemini_dashboard.token
+  deepseek_backup_key:
+    file: ./security/deepseek_backup.key
+  gemini_backup_key:
+    file: ./security/gemini_backup.key

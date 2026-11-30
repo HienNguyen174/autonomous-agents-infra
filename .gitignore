@@ -1,0 +1,22 @@
+# Independent agent repositories
+deepseek/
+gemini/
+
+# Secrets and private runtime data
+security/
+vault/
+arena-data/
+*.key
+*.token
+*.pem
+.env
+.env.*
+
+# Generated/cache files
+__pycache__/
+*.pyc
+*.log
+*.bak
+*.bak[0-9]*
+vault_cleanup_report.json
+

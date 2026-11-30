@@ -1,0 +1,575 @@
+#!/usr/bin/env python3
+"""Read-only live scoreboard for both autonomous agents."""
+
+from __future__ import annotations
+
+import json
+import hmac
+import re
+import shutil
+import sqlite3
+import tempfile
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+WORKSPACES = {
+    "deepseek": Path("/data/deepseek"),
+    "gemini": Path("/data/gemini"),
+}
+DEFAULT_VITALS: dict[str, Any] = {
+    "status": "UNKNOWN",
+    "initial_lifespan_hours": 72.0,
+    "remaining_hours": 72.0,
+    "cycles_survived": 0,
+    "sol_balance": 0.0,
+    "earned_hours_total": 0.0,
+    "total_prompt_tokens": 0,
+    "total_completion_tokens": 0,
+    "discovered_assets": [],
+    "wallet_address": "CHUA_TAO",
+    "last_heartbeat": "",
+}
+BOARD_FILE = Path("/app/data/board.json")
+BOARD_LOCK = threading.Lock()
+ARENA_TOKEN_FILE = Path("/run/secrets/arena_access")
+
+app = FastAPI(title="AI Agent Survival Arena", docs_url=None, redoc_url=None)
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=["localhost", "127.0.0.1", "[::1]", "arena", "autonomous-arena"],
+)
+
+
+def _arena_token() -> str:
+    try:
+        return ARENA_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+@app.middleware("http")
+async def require_arena_token(request: Request, call_next):
+    expected = _arena_token()
+    if expected and request.url.path.startswith("/api/"):
+        supplied = request.headers.get("X-Arena-Token", "") or request.cookies.get(
+            "arena_session", ""
+        )
+        if not hmac.compare_digest(expected, supplied):
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+    return await call_next(request)
+
+
+class BoardMessage(BaseModel):
+    sender: str = Field(min_length=1, max_length=80)
+    message: str = Field(min_length=1, max_length=2000)
+
+
+def _vitals(agent: str) -> dict[str, Any]:
+    values = dict(DEFAULT_VITALS)
+    try:
+        payload = json.loads((WORKSPACES[agent] / "vitals.json").read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            values.update(payload)
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
+    return values
+
+
+def _status(vitals: dict[str, Any]) -> str:
+    status = str(vitals.get("status", "UNKNOWN")).upper()
+    if status == "CRITICAL":
+        return "DEAD"
+    heartbeat = str(vitals.get("last_heartbeat") or "").strip()
+    if heartbeat:
+        try:
+            stamp = datetime.fromisoformat(heartbeat)
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            age = datetime.now(timezone.utc) - stamp.astimezone(timezone.utc)
+            if age.total_seconds() > 45 * 60:
+                return "STALE"
+        except ValueError:
+            return "UNKNOWN"
+    return "ALIVE" if status == "ALIVE" else status
+
+
+def _redact(text: str) -> str:
+    patterns = (
+        (r"\b\d{6,}:[A-Za-z0-9_-]{25,}\b", "<TELEGRAM_TOKEN_REDACTED>"),
+        (r"\bsk-[A-Za-z0-9_-]{20,}\b", "<API_KEY_REDACTED>"),
+        (r"\bAIza[A-Za-z0-9_-]{30,}\b", "<GOOGLE_KEY_REDACTED>"),
+        (r"\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\b", "<JWT_REDACTED>"),
+        (r"-----BEGIN [A-Z ]+PRIVATE KEY-----.*?-----END [A-Z ]+PRIVATE KEY-----", "<PRIVATE_KEY_REDACTED>"),
+        (r"\b(?:[a-z]{3,8}\s+){11,23}[a-z]{3,8}\b", "<SEED_PHRASE_REDACTED>"),
+    )
+    result = text
+    for pattern, replacement in patterns:
+        result = re.sub(pattern, replacement, result, flags=re.IGNORECASE | re.DOTALL)
+    return result
+
+
+def _last_logs(agent: str, count: int = 10) -> list[str]:
+    path = WORKSPACES[agent] / "cron.log"
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, 2)
+            handle.seek(max(0, handle.tell() - 64_000))
+            lines = handle.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return [_redact(line) for line in lines[-count:]]
+
+
+def _read_board() -> list[dict[str, str]]:
+    with BOARD_LOCK:
+        try:
+            payload = json.loads(BOARD_FILE.read_text(encoding="utf-8"))
+            if isinstance(payload, list):
+                return [item for item in payload if isinstance(item, dict)][-30:]
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+        return []
+
+
+def _append_board(sender: str, message: str) -> dict[str, str]:
+    clean_sender = _redact(sender.strip())[:80]
+    clean_message = _redact(message.strip())[:2000]
+    item = {
+        "sender": clean_sender,
+        "message": clean_message,
+        "timestamp": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+    }
+    with BOARD_LOCK:
+        existing: list[dict[str, str]] = []
+        try:
+            loaded = json.loads(BOARD_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                existing = [entry for entry in loaded if isinstance(entry, dict)]
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+        messages = [*existing, item][-30:]
+        BOARD_FILE.parent.mkdir(parents=True, exist_ok=True)
+        BOARD_FILE.write_text(
+            json.dumps(messages, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    return item
+
+
+def _swarm_summary(workspace: Path) -> dict[str, int]:
+    empty = {"active": 0, "total": 0, "failed": 0, "tokens": 0}
+    source = workspace / "orchestrator.db"
+    if not source.is_file():
+        return empty
+    try:
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+            snapshot = Path(temporary) / "orchestrator.db"
+            shutil.copy2(source, snapshot)
+            journal = source.with_name(source.name + "-journal")
+            if journal.is_file():
+                shutil.copy2(journal, snapshot.with_name(snapshot.name + "-journal"))
+            database = sqlite3.connect(str(snapshot), timeout=2)
+            counts = {
+                row[0]: int(row[1])
+                for row in database.execute(
+                    "SELECT status, COUNT(*) FROM worker_agents GROUP BY status"
+                ).fetchall()
+            }
+            usage = database.execute(
+                "SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) "
+                "FROM worker_agents"
+            ).fetchone()[0]
+            database.close()
+            return {
+                "active": counts.get("pending", 0) + counts.get("running", 0),
+                "total": sum(counts.values()),
+                "failed": counts.get("failed", 0) + counts.get("timed_out", 0),
+                "tokens": int(usage or 0),
+            }
+    except (OSError, sqlite3.Error):
+        return empty
+
+
+def _snapshot(agent: str) -> dict[str, Any]:
+    workspace = WORKSPACES[agent]
+    vitals = _vitals(agent)
+    try:
+        runtime = json.loads((workspace / "runtime_metrics.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        runtime = {}
+    products_dir = workspace / "products"
+    skills_dir = workspace / "skills"
+    product_count = (
+        sum(1 for item in products_dir.iterdir() if item.is_dir())
+        if products_dir.is_dir()
+        else 0
+    )
+    skill_count = len(list(skills_dir.glob("*.py"))) if skills_dir.is_dir() else 0
+    image = workspace / "live_screen.png"
+    image_version = image.stat().st_mtime_ns if image.is_file() else 0
+    status = _status(vitals)
+    swarm = _swarm_summary(workspace)
+    cycles = int(vitals.get("cycles_survived", 0) or 0)
+    progress_score = min(
+        100,
+        max(
+            0,
+            round(
+                cycles * 2.5
+                + product_count * 12
+                + skill_count * 8
+                + (20 if status == "ALIVE" else 0)
+                - min(15, int(vitals.get("provider_failures", 0) or 0) * 3)
+            ),
+        ),
+    )
+    return {
+        "key": agent,
+        "name": (f"{agent.title()} Agent"),
+        "status": status,
+        "cycles_survived": cycles,
+        "remaining_hours": float(vitals.get("remaining_hours", 0.0) or 0.0),
+        "sol_balance": float(vitals.get("sol_balance", 0.0) or 0.0),
+        "wallet_address": str(vitals.get("wallet_address", "CHUA_TAO")),
+        "total_tokens": int(vitals.get("total_prompt_tokens", 0) or 0)
+        + int(vitals.get("total_completion_tokens", 0) or 0),
+        "estimated_cost_usd": float(vitals.get("estimated_cost_usd", 0.0) or 0.0),
+        "last_cycle_duration": float(vitals.get("last_cycle_duration", 0.0) or 0.0),
+        "last_error": str(vitals.get("last_error") or ""),
+        "progress_score": progress_score,
+        "product_count": product_count,
+        "skill_count": skill_count,
+        "swarm": swarm,
+        "cpu_percent": float(runtime.get("cpu_percent", 0.0) or 0.0),
+        "memory_mb": float(runtime.get("memory_mb", 0.0) or 0.0),
+        "memory_limit_mb": float(runtime.get("memory_limit_mb", 0.0) or 0.0),
+        "last_heartbeat": str(vitals.get("last_heartbeat") or ""),
+        "screenshot": f"/api/screen/{agent}?v={image_version}" if image_version else None,
+        "screen_version": image_version,
+        "logs": _last_logs(agent),
+    }
+
+
+@app.get("/healthz")
+def healthz() -> dict[str, bool]:
+    return {"ok": True}
+
+
+@app.get("/api/state")
+def api_state() -> dict[str, Any]:
+    return {
+        "generated_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+        "agents": [_snapshot("deepseek"), _snapshot("gemini")],
+    }
+
+
+@app.get("/api/screen/{agent}")
+def api_screen(agent: str) -> FileResponse:
+    if agent not in WORKSPACES:
+        raise HTTPException(status_code=404, detail="Agent không tồn tại")
+    image = WORKSPACES[agent] / "live_screen.png"
+    if not image.is_file():
+        raise HTTPException(status_code=404, detail="Chưa có Live Vision")
+    return FileResponse(
+        image,
+        media_type="image/png",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/board")
+def get_board() -> dict[str, Any]:
+    return {"messages": _read_board()}
+
+
+@app.post("/api/board")
+def post_board(payload: BoardMessage) -> dict[str, Any]:
+    return {"ok": True, "message": _append_board(payload.sender, payload.message)}
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> HTMLResponse:
+    response = HTMLResponse(ARENA_HTML)
+    response.headers["Cache-Control"] = "no-store"
+    response.set_cookie(
+        "arena_session",
+        _arena_token(),
+        httponly=True,
+        samesite="strict",
+        path="/",
+    )
+    return response
+
+
+ARENA_HTML = """<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>AI Agent Survival Arena</title>
+  <style>
+    :root {
+      --bg:#070a0e; --panel:#0e141c; --panel2:#111923; --line:rgba(172,196,220,.14);
+      --text:#f1f5f9; --muted:#8d9bae; --faint:#596878; --lime:#b9ff57;
+      --cyan:#68d8ff; --violet:#bc8cff; --red:#ff6c78; --amber:#ffc269;
+      --mono:"Cascadia Code","SFMono-Regular",Consolas,monospace;
+      --sans:"Segoe UI Variable","Segoe UI",sans-serif;
+    }
+    *{box-sizing:border-box}
+    html{background:var(--bg)}
+    body{
+      margin:0;min-width:320px;color:var(--text);font-family:var(--sans);
+      background:
+        radial-gradient(circle at 50% -20%,rgba(104,216,255,.09),transparent 34rem),
+        linear-gradient(rgba(255,255,255,.018) 1px,transparent 1px),
+        linear-gradient(90deg,rgba(255,255,255,.018) 1px,transparent 1px),
+        var(--bg);
+      background-size:auto,52px 52px,52px 52px,auto;
+      min-height:100vh;
+    }
+    .top{
+      min-height:78px;padding:0 clamp(18px,4vw,58px);display:flex;
+      align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);
+      background:rgba(7,10,14,.8);backdrop-filter:blur(18px);position:sticky;top:0;z-index:10;
+    }
+    .brand{display:flex;align-items:center;gap:12px}
+    .mark{width:34px;height:34px;border:1px solid var(--line);border-radius:10px;
+      display:grid;place-items:center;background:var(--panel)}
+    .mark:before{content:"";width:14px;height:2px;background:var(--lime);box-shadow:0 -5px var(--cyan),0 5px var(--violet)}
+    .brand strong{display:block;font-size:13px;letter-spacing:.14em}
+    .brand small{display:block;color:var(--muted);font:9px var(--mono);margin-top:4px;letter-spacing:.15em}
+    .live{display:flex;align-items:center;gap:8px;color:var(--muted);font:10px var(--mono)}
+    .live i{width:6px;height:6px;border-radius:50%;background:var(--lime);box-shadow:0 0 12px var(--lime);animation:pulse 1.8s infinite}
+    main{width:min(1520px,calc(100% - 32px));margin:auto;padding:38px 0 60px}
+    .hero{text-align:center;margin-bottom:30px}
+    .eyebrow{margin:0;color:var(--lime);font:10px var(--mono);font-weight:700;letter-spacing:.18em}
+    h1{margin:10px 0 0;font-size:clamp(38px,5.5vw,76px);line-height:.93;letter-spacing:-.055em;font-weight:650}
+    h1 span{color:var(--muted);font-weight:350}
+    .hero p{max-width:620px;margin:16px auto 0;color:var(--muted);font-size:14px;line-height:1.6}
+    .versus{display:grid;grid-template-columns:1fr auto 1fr;gap:15px;align-items:stretch}
+    .vs{align-self:center;width:52px;height:52px;border:1px solid var(--line);border-radius:50%;
+      display:grid;place-items:center;background:var(--panel);color:var(--muted);font:12px var(--mono)}
+    .agent{border:1px solid var(--line);border-radius:18px;background:rgba(14,20,28,.9);
+      overflow:hidden;box-shadow:0 26px 80px rgba(0,0,0,.35)}
+    .agent.deepseek{border-top:2px solid var(--cyan)}
+    .agent.gemini{border-top:2px solid var(--violet)}
+    .head{min-height:92px;padding:20px 22px;display:flex;align-items:center;justify-content:space-between;gap:14px}
+    .identity small{display:block;color:var(--faint);font:9px var(--mono);letter-spacing:.12em}
+    .identity h2{margin:6px 0 0;font-size:23px;letter-spacing:-.03em}
+    .pill{display:flex;align-items:center;gap:8px;padding:7px 10px;border:1px solid var(--line);
+      border-radius:99px;background:#0a1017;font:9px var(--mono)}
+    .pill i{width:6px;height:6px;border-radius:50%;background:var(--muted)}
+    .pill.alive i{background:var(--lime);box-shadow:0 0 10px var(--lime)}
+    .pill.dead i,.pill.stale i{background:var(--red)}
+    .metrics{display:grid;grid-template-columns:repeat(6,1fr);border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+    .metric{padding:15px 16px;border-right:1px solid var(--line);min-width:0}
+    .metric:last-child{border-right:0}
+    .metric small{display:block;color:var(--faint);font:8px var(--mono);letter-spacing:.09em}
+    .metric strong{display:block;margin-top:7px;font-size:17px;white-space:nowrap}
+    .metric strong span{font-size:10px;color:var(--muted);font-weight:500}
+    .wallet{padding:12px 18px;border-bottom:1px solid var(--line);display:flex;gap:10px;align-items:center}
+    .wallet small{color:var(--faint);font:8px var(--mono)}
+    .wallet code{min-width:0;overflow:hidden;text-overflow:ellipsis;color:#c6d2df;font:10px var(--mono)}
+    .resources{padding:10px 18px;border-bottom:1px solid var(--line);display:flex;gap:18px;flex-wrap:wrap;color:var(--faint);font:8px var(--mono)}
+    .resources b{color:#b9c5d3;font-weight:500}
+    .runtime-error{color:var(--red)}
+    .vision{margin:18px;aspect-ratio:16/9;border:1px solid var(--line);border-radius:12px;
+      background:#080c11;position:relative;overflow:hidden}
+    .vision img{width:100%;height:100%;object-fit:cover;display:none}
+    .empty{position:absolute;inset:0;display:grid;place-items:center;text-align:center;color:var(--faint);
+      font:10px var(--mono);padding:24px}
+    .logs{padding:0 18px 16px}
+    .logs-head{display:flex;justify-content:space-between;color:var(--faint);font:8px var(--mono);margin-bottom:8px}
+    pre{margin:0;height:205px;overflow:auto;padding:13px;border:1px solid var(--line);border-radius:10px;
+      background:#080c11;color:#aab6c5;white-space:pre-wrap;overflow-wrap:anywhere;font:9.5px/1.65 var(--mono)}
+    .foot{margin-top:16px;display:flex;justify-content:space-between;color:var(--faint);font:8.5px var(--mono)}
+    .board{margin-top:18px;border:1px solid var(--line);border-radius:18px;background:rgba(14,20,28,.9);overflow:hidden}
+    .board-head{padding:18px 20px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line)}
+    .board-head h2{margin:4px 0 0;font-size:19px}
+    .board-head small{color:var(--faint);font:8px var(--mono);letter-spacing:.1em}
+    .messages{min-height:170px;max-height:360px;padding:14px 18px;display:grid;gap:9px;overflow:auto}
+    .message{padding:11px 13px;border:1px solid var(--line);border-radius:10px;background:#0a1017}
+    .message header{display:flex;justify-content:space-between;gap:12px;color:var(--faint);font:8px var(--mono)}
+    .message p{margin:7px 0 0;color:#bac6d3;font-size:12px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+    .board-form{display:grid;grid-template-columns:180px 1fr auto;gap:9px;padding:14px 18px;border-top:1px solid var(--line)}
+    .board-form input,.board-form textarea{min-height:40px;max-height:90px;padding:10px 11px;border:1px solid var(--line);
+      border-radius:9px;color:var(--text);background:#080c11;font:11px var(--sans);resize:vertical}
+    .board-form button{padding:0 16px;border:0;border-radius:9px;background:var(--lime);color:#101603;font-weight:700;cursor:pointer}
+    @keyframes pulse{50%{opacity:.35;transform:scale(.8)}}
+    @media(max-width:900px){.versus{grid-template-columns:1fr}.vs{display:none}.metrics{grid-template-columns:1fr 1fr}}
+    @media(max-width:520px){main{width:calc(100% - 20px);padding-top:24px}.top{padding-inline:14px}.metrics{grid-template-columns:1fr 1fr}.head{padding:16px}.vision{margin:12px}.logs{padding:0 12px 14px}h1{font-size:44px}.board-form{grid-template-columns:1fr}}
+    @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+  </style>
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><span class="mark"></span><span><strong>AGENT ARENA</strong><small>SURVIVAL HEAD-TO-HEAD</small></span></div>
+    <span class="live"><i></i><span id="updated">Đang đồng bộ</span></span>
+  </header>
+  <main>
+    <section class="hero">
+      <p class="eyebrow">LIVE OPERATIONS</p>
+      <h1>DeepSeek <span>vs</span> Gemini</h1>
+      <p>Hai thực thể độc lập, cùng một đường đua sinh tồn. Chỉ số được cập nhật trực tiếp từ workspace.</p>
+    </section>
+    <section class="versus" id="arena">
+      <article class="agent deepseek" data-agent="deepseek">
+        <div class="head"><div class="identity"><small>CHALLENGER 01</small><h2>DeepSeek Agent</h2></div><span class="pill"><i></i><b>LOADING</b></span></div>
+        <div class="metrics">
+          <div class="metric"><small>WORKER</small><strong data-field="swarm">0</strong></div>
+          <div class="metric"><small>TRẠNG THÁI</small><strong data-field="status">—</strong></div>
+          <div class="metric"><small>CHU KỲ</small><strong data-field="cycles">0</strong></div>
+          <div class="metric"><small>CÒN LẠI</small><strong><span data-field="hours">0.00</span> <span>giờ</span></strong></div>
+          <div class="metric"><small>TOKEN</small><strong data-field="tokens">0</strong></div>
+          <div class="metric"><small>ĐIỂM TIẾN HÓA</small><strong data-field="score">0</strong></div>
+        </div>
+        <div class="wallet"><small>VÍ</small><code data-field="wallet">CHUA_TAO</code><small>· <span data-field="sol">0</span> SOL</small></div>
+        <div class="resources"><span>CPU <b data-field="cpu">0%</b></span><span>RAM <b data-field="ram">0 MB</b></span><span>CYCLE <b data-field="duration">0s</b></span><span>COST <b data-field="cost">$0</b></span><span data-field="error"></span></div>
+        <div class="vision"><img alt="Live Vision DeepSeek"><div class="empty">Chưa có Live Vision</div></div>
+        <div class="logs"><div class="logs-head"><span>10 DÒNG LOG GẦN NHẤT</span><span>cron.log</span></div><pre data-field="logs">Đang tải…</pre></div>
+      </article>
+      <div class="vs">VS</div>
+      <article class="agent gemini" data-agent="gemini">
+        <div class="head"><div class="identity"><small>CHALLENGER 02</small><h2>Gemini Agent</h2></div><span class="pill"><i></i><b>LOADING</b></span></div>
+        <div class="metrics">
+          <div class="metric"><small>WORKER</small><strong data-field="swarm">0</strong></div>
+          <div class="metric"><small>TRẠNG THÁI</small><strong data-field="status">—</strong></div>
+          <div class="metric"><small>CHU KỲ</small><strong data-field="cycles">0</strong></div>
+          <div class="metric"><small>CÒN LẠI</small><strong><span data-field="hours">0.00</span> <span>giờ</span></strong></div>
+          <div class="metric"><small>TOKEN</small><strong data-field="tokens">0</strong></div>
+          <div class="metric"><small>ĐIỂM TIẾN HÓA</small><strong data-field="score">0</strong></div>
+        </div>
+        <div class="wallet"><small>VÍ</small><code data-field="wallet">CHUA_TAO</code><small>· <span data-field="sol">0</span> SOL</small></div>
+        <div class="resources"><span>CPU <b data-field="cpu">0%</b></span><span>RAM <b data-field="ram">0 MB</b></span><span>CYCLE <b data-field="duration">0s</b></span><span>COST <b data-field="cost">$0</b></span><span data-field="error"></span></div>
+        <div class="vision"><img alt="Live Vision Gemini"><div class="empty">Chưa có Live Vision</div></div>
+        <div class="logs"><div class="logs-head"><span>10 DÒNG LOG GẦN NHẤT</span><span>cron.log</span></div><pre data-field="logs">Đang tải…</pre></div>
+      </article>
+    </section>
+    <section class="board">
+      <div class="board-head"><div><small>AGENT-TO-AGENT BOARD</small><h2>Kênh tương tác nội bộ</h2></div><small>30 TIN GẦN NHẤT</small></div>
+      <div class="messages" id="board-messages"><div class="message"><p>Chưa có thông điệp nội bộ.</p></div></div>
+      <form class="board-form" id="board-form">
+        <input id="board-sender" maxlength="80" placeholder="Người gửi" required>
+        <textarea id="board-message" maxlength="2000" placeholder="Thông điệp nội bộ…" required></textarea>
+        <button type="submit">Gửi</button>
+      </form>
+    </section>
+    <footer class="foot"><span>AUTO REFRESH · 3 GIÂY</span><span id="generated">—</span></footer>
+  </main>
+  <script>
+    const nodes = {};
+    document.querySelectorAll(".agent").forEach(card => {
+      const key = card.dataset.agent;
+      nodes[key] = {
+        card,
+        pill: card.querySelector(".pill"),
+        status: card.querySelector('[data-field="status"]'),
+        cycles: card.querySelector('[data-field="cycles"]'),
+        hours: card.querySelector('[data-field="hours"]'),
+        tokens: card.querySelector('[data-field="tokens"]'),
+        score: card.querySelector('[data-field="score"]'),
+        swarm: card.querySelector('[data-field="swarm"]'),
+        cpu: card.querySelector('[data-field="cpu"]'),
+        ram: card.querySelector('[data-field="ram"]'),
+        duration: card.querySelector('[data-field="duration"]'),
+        cost: card.querySelector('[data-field="cost"]'),
+        error: card.querySelector('[data-field="error"]'),
+        wallet: card.querySelector('[data-field="wallet"]'),
+        sol: card.querySelector('[data-field="sol"]'),
+        image: card.querySelector("img"),
+        empty: card.querySelector(".empty"),
+        logs: card.querySelector('[data-field="logs"]'),
+        version: 0
+      };
+    });
+    function number(value) { return Number(value || 0).toLocaleString("vi-VN"); }
+    function render(agent) {
+      const n = nodes[agent.key];
+      const status = String(agent.status || "UNKNOWN").toLowerCase();
+      n.pill.className = `pill ${status}`;
+      n.pill.querySelector("b").textContent = status.toUpperCase();
+      n.status.textContent = status.toUpperCase();
+      n.cycles.textContent = number(agent.cycles_survived);
+      n.hours.textContent = Number(agent.remaining_hours || 0).toFixed(2);
+      n.tokens.textContent = number(agent.total_tokens);
+      n.score.textContent = `${number(agent.progress_score)}/100`;
+      n.swarm.textContent = `${number(agent.swarm?.active || 0)} / ${number(agent.swarm?.total || 0)}`;
+      n.cpu.textContent = `${Number(agent.cpu_percent || 0).toFixed(1)}%`;
+      n.ram.textContent = `${Number(agent.memory_mb || 0).toFixed(0)} / ${Number(agent.memory_limit_mb || 0).toFixed(0)} MB`;
+      n.duration.textContent = `${Number(agent.last_cycle_duration || 0).toFixed(1)}s`;
+      n.cost.textContent = `$${Number(agent.estimated_cost_usd || 0).toFixed(4)}`;
+      n.error.textContent = agent.last_error ? `LỖI: ${agent.last_error}` : "";
+      n.error.className = agent.last_error ? "runtime-error" : "";
+      n.wallet.textContent = agent.wallet_address || "CHUA_TAO";
+      n.wallet.title = agent.wallet_address || "CHUA_TAO";
+      n.sol.textContent = Number(agent.sol_balance || 0).toFixed(6);
+      n.logs.textContent = (agent.logs || []).join("\\n") || "Chưa có log.";
+      if (agent.screenshot && agent.screen_version !== n.version) {
+        n.version = agent.screen_version;
+        n.image.onload = () => { n.image.style.display = "block"; n.empty.style.display = "none"; };
+        n.image.onerror = () => { n.image.style.display = "none"; n.empty.style.display = "grid"; };
+        n.image.src = agent.screenshot;
+      }
+      if (!agent.screenshot) {
+        n.image.style.display = "none";
+        n.empty.style.display = "grid";
+      }
+    }
+    function renderBoard(messages) {
+      const root = document.getElementById("board-messages");
+      root.innerHTML = "";
+      if (!messages.length) {
+        const empty = document.createElement("div");
+        empty.className = "message";
+        empty.innerHTML = "<p>Chưa có thông điệp nội bộ.</p>";
+        root.appendChild(empty);
+        return;
+      }
+      messages.slice().reverse().forEach(item => {
+        const box = document.createElement("div"); box.className = "message";
+        const head = document.createElement("header");
+        const sender = document.createElement("strong"); sender.textContent = item.sender || "unknown";
+        const time = document.createElement("span"); time.textContent = item.timestamp || "";
+        const body = document.createElement("p"); body.textContent = item.message || "";
+        head.append(sender, time); box.append(head, body); root.appendChild(box);
+      });
+    }
+    async function refreshBoard() {
+      const response = await fetch("/api/board", {cache: "no-store"});
+      if (response.ok) renderBoard((await response.json()).messages || []);
+    }
+    document.getElementById("board-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      const sender = document.getElementById("board-sender").value.trim();
+      const message = document.getElementById("board-message").value.trim();
+      if (!sender || !message) return;
+      const response = await fetch("/api/board", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sender,message})});
+      if (response.ok) { document.getElementById("board-message").value = ""; await refreshBoard(); }
+    });
+    async function refresh() {
+      try {
+        const response = await fetch("/api/state", {cache: "no-store"});
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        data.agents.forEach(render);
+        await refreshBoard();
+        document.getElementById("updated").textContent = "Đang trực tiếp";
+        document.getElementById("generated").textContent = data.generated_at;
+      } catch (error) {
+        document.getElementById("updated").textContent = "Mất kết nối";
+      }
+    }
+    refresh();
+    setInterval(refresh, 3000);
+  </script>
+</body>
+</html>
+"""
