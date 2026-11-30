@@ -271,6 +271,16 @@ def _snapshot(agent: str) -> dict[str, Any]:
          for key in ("title", "test", "evidence", "decision", "budget", "stop")}
         for item in opportunities[:5] if isinstance(item, dict)
     ]
+    try:
+        requests = json.loads((workspace / "approval_requests.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        requests = []
+    approvals = [
+        {key: _redact(str(item.get(key, "")))[:800]
+         for key in ("action", "destination", "preview", "reason", "artifact")}
+        for item in (requests[:10] if isinstance(requests, list) else [])
+        if isinstance(item, dict) and all(item.get(k) for k in ("action", "destination", "preview"))
+    ]
     activity = vitals.get("activity")
     if not isinstance(activity, dict):
         activity = {}
@@ -340,6 +350,7 @@ def _snapshot(agent: str) -> dict[str, Any]:
         },
         "next_wakeup": wakeup,
         "opportunities": opportunities,
+        "approvals": approvals,
     }
 
 
@@ -542,6 +553,10 @@ ARENA_HTML = """<!doctype html>
         <div class="logs"><div class="logs-head"><span>10 DÒNG LOG GẦN NHẤT</span><span>cron.log</span></div><pre data-field="logs">Đang tải…</pre></div>
       </article>
     </section>
+    <section class="board" aria-labelledby="approvals-title">
+      <div class="board-head"><h2 id="approvals-title">Cần bạn xử lý</h2></div>
+      <div class="messages" id="approvals">Đang tải…</div>
+    </section>
     <section class="board" aria-labelledby="opportunities-title">
       <div class="board-head"><h2 id="opportunities-title">Cơ hội và thử nghiệm</h2></div>
       <div class="messages" id="opportunities">Đang tải…</div>
@@ -723,6 +738,28 @@ ARENA_HTML = """<!doctype html>
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const data = await response.json();
         data.agents.forEach(render);
+        const approvals = document.getElementById("approvals");
+        approvals.replaceChildren();
+        for (const agent of data.agents) {
+          for (const item of agent.approvals || []) {
+            const box = document.createElement("article");
+            box.className = "message";
+            const title = document.createElement("strong");
+            title.textContent = agent.name + " · " + item.action;
+            box.appendChild(title);
+            for (const [label, value] of Object.entries({
+              "Nơi gửi": item.destination, "Lý do": item.reason,
+              "Bản xem trước": item.preview, "Gói hoặc tệp": item.artifact
+            })) {
+              if (!value) continue;
+              const line = document.createElement("p");
+              line.textContent = label + " · " + value;
+              box.appendChild(line);
+            }
+            approvals.appendChild(box);
+          }
+        }
+        if (!approvals.childElementCount) approvals.textContent = "Chưa có yêu cầu cụ thể từ agent.";
         const root = document.getElementById("opportunities");
         root.replaceChildren();
         for (const agent of data.agents) {
