@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import json
 import hmac
+import os
 import re
 import shutil
 import sqlite3
 import tempfile
 import threading
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -19,9 +20,10 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+LOCAL_ROOT = os.environ.get("ARENA_LOCAL_WORKSPACE_ROOT")
 WORKSPACES = {
-    "deepseek": Path("/data/deepseek"),
-    "gemini": Path("/data/gemini"),
+    key: Path(LOCAL_ROOT) / key / "workspace" if LOCAL_ROOT else Path("/data") / key
+    for key in ("deepseek", "gemini")
 }
 DEFAULT_VITALS: dict[str, Any] = {
     "status": "UNKNOWN",
@@ -36,8 +38,11 @@ DEFAULT_VITALS: dict[str, Any] = {
     "wallet_address": "CHUA_TAO",
     "last_heartbeat": "",
 }
-BOARD_FILE = Path("/app/data/board.json")
+BOARD_FILE = (Path(LOCAL_ROOT) / "arena-data" if LOCAL_ROOT else Path("/app/data")) / "board.json"
 BOARD_LOCK = threading.Lock()
+FINANCE_FILE = BOARD_FILE.with_name("finance.sqlite3")
+BANGKOK = timezone(timedelta(hours=7))
+DAILY_TARGET_CENTS = 2000
 ARENA_TOKEN_FILE = Path("/run/secrets/arena_access")
 
 app = FastAPI(title="AI Agent Survival Arena", docs_url=None, redoc_url=None)
@@ -69,6 +74,49 @@ async def require_arena_token(request: Request, call_next):
 class BoardMessage(BaseModel):
     sender: str = Field(min_length=1, max_length=80)
     message: str = Field(min_length=1, max_length=2000)
+
+
+class DailyFinance(BaseModel):
+    day: date
+    revenue_cents: int = Field(ge=0, le=100_000_000)
+    cost_cents: int = Field(ge=0, le=100_000_000)
+    source: str = Field(min_length=1, max_length=240)
+
+
+def _finance() -> dict[str, Any]:
+    today = datetime.now(BANGKOK).date()
+    start = today - timedelta(days=6)
+    if not FINANCE_FILE.exists():
+        return {"today": today.isoformat(), "target_cents": DAILY_TARGET_CENTS, "days": []}
+    with sqlite3.connect(FINANCE_FILE) as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute(
+            "SELECT day, revenue_cents, cost_cents, source FROM daily_finance "
+            "WHERE day BETWEEN ? AND ? ORDER BY day DESC",
+            (start.isoformat(), today.isoformat()),
+        ).fetchall()
+    return {"today": today.isoformat(), "target_cents": DAILY_TARGET_CENTS, "days": [dict(row) for row in rows]}
+
+
+@app.put("/api/finance")
+def save_finance(payload: DailyFinance, request: Request) -> dict[str, Any]:
+    if request.headers.get("origin") != f"{request.url.scheme}://{request.url.netloc}":
+        raise HTTPException(status_code=403, detail="Origin not allowed")
+    source = payload.source.strip()
+    if payload.day > datetime.now(BANGKOK).date() or not source:
+        raise HTTPException(status_code=422, detail="Ngày hoặc nguồn đối soát không hợp lệ")
+    with sqlite3.connect(FINANCE_FILE) as db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS daily_finance ("
+            "day TEXT PRIMARY KEY, revenue_cents INTEGER NOT NULL, "
+            "cost_cents INTEGER NOT NULL, source TEXT NOT NULL)"
+        )
+        db.execute(
+            "INSERT INTO daily_finance VALUES (?, ?, ?, ?) ON CONFLICT(day) DO UPDATE SET "
+            "revenue_cents=excluded.revenue_cents, cost_cents=excluded.cost_cents, source=excluded.source",
+            (payload.day.isoformat(), payload.revenue_cents, payload.cost_cents, _redact(source)),
+        )
+    return _finance()
 
 
 def _vitals(agent: str) -> dict[str, Any]:
@@ -204,6 +252,32 @@ def _snapshot(agent: str) -> dict[str, Any]:
         runtime = json.loads((workspace / "runtime_metrics.json").read_text(encoding="utf-8"))
     except (OSError, ValueError, json.JSONDecodeError):
         runtime = {}
+    try:
+        wakeup = datetime.fromtimestamp(
+            float((workspace / "next_wakeup.txt").read_text(encoding="utf-8")),
+            BANGKOK,
+        ).isoformat()
+    except (OSError, ValueError, OverflowError):
+        wakeup = None
+    try:
+        opportunities = json.loads((workspace / "opportunities.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        opportunities = []
+    if not isinstance(opportunities, list):
+        opportunities = []
+    opportunities = [
+        {key: _redact(str(item.get(key, "")))[:200]
+         for key in ("title", "test", "evidence", "decision", "budget", "stop")}
+        for item in opportunities[:5] if isinstance(item, dict)
+    ]
+    activity = vitals.get("activity")
+    if not isinstance(activity, dict):
+        activity = {}
+    phase = activity.get("phase")
+    if (workspace / "PAUSE.flag").exists():
+        phase = "paused"
+    elif vitals.get("last_error") == "daily_token_budget_exhausted" and phase not in {"model", "tool"}:
+        phase = "budget_exhausted"
     products_dir = workspace / "products"
     skills_dir = workspace / "skills"
     product_count = (
@@ -254,6 +328,17 @@ def _snapshot(agent: str) -> dict[str, Any]:
         "screenshot": f"/api/screen/{agent}?v={image_version}" if image_version else None,
         "screen_version": image_version,
         "logs": _last_logs(agent),
+        "activity": {
+            "phase": phase,
+            "step": activity.get("step"),
+            "tool": _redact(str(activity.get("tool", "")))[:80],
+            "started_at": activity.get("started_at"),
+            "time": activity.get("time"),
+            "tokens": activity.get("tokens"),
+            "events": activity.get("events", []),
+        },
+        "next_wakeup": wakeup,
+        "opportunities": opportunities,
     }
 
 
@@ -267,6 +352,7 @@ def api_state() -> dict[str, Any]:
     return {
         "generated_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
         "agents": [_snapshot("deepseek"), _snapshot("gemini")],
+        "finance": _finance(),
     }
 
 
@@ -434,6 +520,7 @@ ARENA_HTML = """<!doctype html>
         <div class="wallet"><small>VÍ</small><code data-field="wallet">CHUA_TAO</code><small>· <span data-field="sol">0</span> SOL</small></div>
         <div class="resources"><span>CPU <b data-field="cpu">0%</b></span><span>RAM <b data-field="ram">0 MB</b></span><span>CYCLE <b data-field="duration">0s</b></span><span>COST <b data-field="cost">$0</b></span><span data-field="error"></span></div>
         <div class="vision"><img alt="Live Vision DeepSeek"><div class="empty">Chưa có Live Vision</div></div>
+        <div class="logs"><strong data-field="activity">Đang tải trạng thái…</strong><pre data-field="timeline"></pre></div>
         <div class="logs"><div class="logs-head"><span>10 DÒNG LOG GẦN NHẤT</span><span>cron.log</span></div><pre data-field="logs">Đang tải…</pre></div>
       </article>
       <div class="vs">VS</div>
@@ -450,8 +537,31 @@ ARENA_HTML = """<!doctype html>
         <div class="wallet"><small>VÍ</small><code data-field="wallet">CHUA_TAO</code><small>· <span data-field="sol">0</span> SOL</small></div>
         <div class="resources"><span>CPU <b data-field="cpu">0%</b></span><span>RAM <b data-field="ram">0 MB</b></span><span>CYCLE <b data-field="duration">0s</b></span><span>COST <b data-field="cost">$0</b></span><span data-field="error"></span></div>
         <div class="vision"><img alt="Live Vision Gemini"><div class="empty">Chưa có Live Vision</div></div>
+        <div class="logs"><strong data-field="activity">Đang tải trạng thái…</strong><pre data-field="timeline"></pre></div>
         <div class="logs"><div class="logs-head"><span>10 DÒNG LOG GẦN NHẤT</span><span>cron.log</span></div><pre data-field="logs">Đang tải…</pre></div>
       </article>
+    </section>
+    <section class="board" aria-labelledby="opportunities-title">
+      <div class="board-head"><h2 id="opportunities-title">Cơ hội và thử nghiệm</h2></div>
+      <div class="messages" id="opportunities">Đang tải…</div>
+      <div class="messages"><p>Để tạm dừng hoặc quản lý worker, mở dashboard DeepSeek hoặc Gemini. Xem tên agent trên dashboard trước khi thao tác.</p>
+      <a href="http://127.0.0.1:8081/">Dashboard cổng 8081</a> · <a href="http://127.0.0.1:8082/">Dashboard cổng 8082</a></div>
+    </section>
+    <section class="board" aria-labelledby="finance-title">
+      <div class="board-head"><h2 id="finance-title">Doanh thu và chi phí</h2></div>
+      <div class="messages">
+        <p id="finance-summary">Đang tải số liệu đối soát…</p>
+        <p id="finance-week"></p>
+        <p>Nhập tổng đã đối soát của cả hai agent trong ngày. Lưu lại cùng ngày sẽ cập nhật số cũ.</p>
+      </div>
+      <form class="board-form" id="finance-form">
+        <label>Ngày Bangkok <input id="finance-day" type="date" required></label>
+        <label>Tiền thực nhận (USD) <input id="finance-revenue" type="number" min="0" max="1000000" step="0.01" required></label>
+        <label>Chi phí (USD) <input id="finance-cost" type="number" min="0" max="1000000" step="0.01" required></label>
+        <label>Nguồn đối soát <input id="finance-source" maxlength="240" required></label>
+        <button type="submit">Lưu số liệu</button>
+        <span id="finance-status" role="status"></span>
+      </form>
     </section>
     <section class="board">
       <div class="board-head"><div><small>AGENT-TO-AGENT BOARD</small><h2>Kênh tương tác nội bộ</h2></div><small>30 TIN GẦN NHẤT</small></div>
@@ -491,6 +601,47 @@ ARENA_HTML = """<!doctype html>
       };
     });
     function number(value) { return Number(value || 0).toLocaleString("vi-VN"); }
+    const phases = {
+      model: "Đang chờ model", tool: "Đang chạy công cụ",
+      checkpoint: "Đang lưu kết quả", waiting: "Chờ chu kỳ tiếp theo",
+      paused: "Đã tạm dừng", budget_exhausted: "Đã chạm hạn mức token",
+      provider_cooldown: "Đang chờ nhà cung cấp", repeated_tool: "Đã chặn thao tác lặp"
+    };
+    const clock = value => value ? new Date(value).toLocaleTimeString("vi-VN", {timeZone:"Asia/Bangkok"}) : "";
+    const phase = value => phases[value] || "Chưa có dữ liệu hoạt động";
+    const money = cents => new Intl.NumberFormat("en-US", {style:"currency",currency:"USD"}).format(cents / 100);
+    const financeDay = document.getElementById("finance-day");
+    function renderFinance(finance) {
+      financeDay.max = finance.today;
+      if (!financeDay.value) financeDay.value = finance.today;
+      const today = finance.days.find(row => row.day === finance.today);
+      const net = today ? today.revenue_cents - today.cost_cents : null;
+      document.getElementById("finance-summary").textContent = today
+        ? `Hôm nay · Thu ${money(today.revenue_cents)} · Chi ${money(today.cost_cents)} · Còn lại ${money(net)} · Thiếu ${money(Math.max(0, finance.target_cents - net))} so với mục tiêu. Nguồn: ${today.source}`
+        : `Hôm nay chưa có số liệu đối soát. Mục tiêu còn lại sau chi phí là ${money(finance.target_cents)}/ngày.`;
+      const count = finance.days.length;
+      const total = finance.days.reduce((sum, row) => sum + row.revenue_cents - row.cost_cents, 0);
+      document.getElementById("finance-week").textContent = count
+        ? `7 ngày gần đây · Trung bình sau chi phí ${money(total / count)}/ngày có dữ liệu (${count}/7 ngày).`
+        : "7 ngày gần đây chưa có số liệu.";
+    }
+    document.getElementById("finance-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      const status = document.getElementById("finance-status");
+      const cents = id => Math.round(Number(document.getElementById(id).value) * 100);
+      try {
+        const response = await fetch("/api/finance", {
+          method:"PUT", headers:{"Content-Type":"application/json"},
+          body: JSON.stringify({day:financeDay.value, revenue_cents:cents("finance-revenue"),
+            cost_cents:cents("finance-cost"), source:document.getElementById("finance-source").value})
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        renderFinance(await response.json());
+        status.textContent = "Đã lưu số liệu.";
+      } catch (error) {
+        status.textContent = `Lưu thất bại (${error.message}).`;
+      }
+    });
     function render(agent) {
       const n = nodes[agent.key];
       const status = String(agent.status || "UNKNOWN").toLowerCase();
@@ -511,6 +662,17 @@ ARENA_HTML = """<!doctype html>
       n.wallet.textContent = agent.wallet_address || "CHUA_TAO";
       n.wallet.title = agent.wallet_address || "CHUA_TAO";
       n.sol.textContent = Number(agent.sol_balance || 0).toFixed(6);
+      const activity = agent.activity || {};
+      const active = ["model", "tool", "checkpoint"].includes(activity.phase);
+      const elapsed = activity.started_at ? Math.max(0, Math.floor((Date.now() - Date.parse(activity.started_at)) / 1000)) : 0;
+      n.card.querySelector('[data-field="activity"]').textContent = [
+        phase(activity.phase), activity.step ? `Bước ${activity.step}` : "",
+        activity.tool || "", active ? `${elapsed} giây từ đầu chu kỳ` : "",
+        activity.tokens != null ? `${number(activity.tokens)} token trong chu kỳ` : "",
+        !active && agent.next_wakeup ? `Lần kiểm tra dự kiến ${clock(agent.next_wakeup)}` : ""
+      ].filter(Boolean).join(" · ");
+      n.card.querySelector('[data-field="timeline"]').textContent = (activity.events || []).slice(-6).reverse()
+        .map(event => [clock(event.time), phase(event.phase), event.tool].filter(Boolean).join(" · ")).join("\\n");
       n.logs.textContent = (agent.logs || []).join("\\n") || "Chưa có log.";
       if (agent.screenshot && agent.screen_version !== n.version) {
         n.version = agent.screen_version;
@@ -560,6 +722,26 @@ ARENA_HTML = """<!doctype html>
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const data = await response.json();
         data.agents.forEach(render);
+        const root = document.getElementById("opportunities");
+        root.replaceChildren();
+        for (const agent of data.agents) {
+          const heading = document.createElement("h3");
+          heading.textContent = agent.name;
+          root.appendChild(heading);
+          const list = document.createElement("ul");
+          for (const item of agent.opportunities || []) {
+            const row = document.createElement("li");
+            row.textContent = [item.title, item.test, item.budget, item.stop, item.evidence, item.decision].filter(Boolean).join(" · ");
+            list.appendChild(row);
+          }
+          if (list.childElementCount) root.appendChild(list);
+          else {
+            const empty = document.createElement("p");
+            empty.textContent = "Agent chưa ghi cơ hội hoặc thử nghiệm.";
+            root.appendChild(empty);
+          }
+        }
+        if (data.finance) renderFinance(data.finance);
         await refreshBoard();
         document.getElementById("updated").textContent = "Đang trực tiếp";
         document.getElementById("generated").textContent = data.generated_at;

@@ -20,4 +20,4 @@ __pycache__/
 *.bak
 *.bak[0-9]*
 vault_cleanup_report.json
-
+/arena-data/finance.sqlite3*
