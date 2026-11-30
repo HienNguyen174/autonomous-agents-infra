@@ -351,6 +351,7 @@ def _snapshot(agent: str) -> dict[str, Any]:
         "next_wakeup": wakeup,
         "opportunities": opportunities,
         "approvals": approvals,
+        "handoff": vitals.get("handoff"),
     }
 
 
@@ -519,7 +520,7 @@ ARENA_HTML = """<!doctype html>
       <p>Hai thực thể độc lập, cùng một đường đua sinh tồn. Chỉ số được cập nhật trực tiếp từ workspace.</p>
     </section>
     <section class="versus" id="arena">
-      <article class="agent deepseek" data-agent="deepseek">
+      <article id="deepseek" class="agent deepseek" data-agent="deepseek">
         <div class="head"><div class="identity"><small>CHALLENGER 01</small><h2>DeepSeek Agent</h2></div><span class="pill"><i></i><b>LOADING</b></span></div>
         <div class="metrics">
           <div class="metric"><small>WORKER</small><strong data-field="swarm">0</strong></div>
@@ -536,7 +537,7 @@ ARENA_HTML = """<!doctype html>
         <div class="logs"><div class="logs-head"><span>10 DÒNG LOG GẦN NHẤT</span><span>cron.log</span></div><pre data-field="logs">Đang tải…</pre></div>
       </article>
       <div class="vs">VS</div>
-      <article class="agent gemini" data-agent="gemini">
+      <article id="gemini" class="agent gemini" data-agent="gemini">
         <div class="head"><div class="identity"><small>CHALLENGER 02</small><h2>Gemini Agent</h2></div><span class="pill"><i></i><b>LOADING</b></span></div>
         <div class="metrics">
           <div class="metric"><small>WORKER</small><strong data-field="swarm">0</strong></div>
@@ -592,6 +593,29 @@ ARENA_HTML = """<!doctype html>
   </main>
   <script>
     const nodes = {};
+    const controls = document.createElement("nav");
+    controls.className = "board messages";
+    controls.setAttribute("aria-label", "Điều hướng Arena");
+    for (const [key, label] of [["", "Cả hai agent"], ["deepseek", "DeepSeek"], ["gemini", "Gemini"]]) {
+      const link = document.createElement("a");
+      link.href = key ? `?agent=${key}#${key}` : location.pathname;
+      link.textContent = label;
+      controls.append(link, " · ");
+    }
+    const jump = document.createElement("a");
+    jump.href = "#approvals-title";
+    jump.textContent = "Tới việc cần tôi";
+    controls.appendChild(jump);
+    document.querySelector(".top").after(controls);
+    const selectedAgent = new URLSearchParams(location.search).get("agent");
+    for (const card of document.querySelectorAll(".agent")) {
+      if (["deepseek", "gemini"].includes(selectedAgent) && card.dataset.agent !== selectedAgent) {
+        card.style.display = "none";
+      }
+      const handoff = document.createElement("p");
+      handoff.dataset.field = "handoff";
+      card.appendChild(handoff);
+    }
     document.querySelectorAll(".agent").forEach(card => {
       const key = card.dataset.agent;
       nodes[key] = {
@@ -689,6 +713,18 @@ ARENA_HTML = """<!doctype html>
       ].filter(Boolean).join(" · ");
       n.card.querySelector('[data-field="timeline"]').textContent = (activity.events || []).slice(-6).reverse()
         .map(event => [clock(event.time), phase(event.phase), event.tool].filter(Boolean).join(" · ")).join("\\n");
+      const handoff = n.card.querySelector('[data-field="handoff"]');
+      handoff.replaceChildren();
+      const commit = agent.handoff?.commit;
+      if (typeof commit === "string" && /^[0-9a-f]{40}$/.test(commit)) {
+        handoff.append(`Checkpoint chu kỳ ${number(agent.handoff.cycle)} · `);
+        if (agent.handoff.pushed) {
+          const link = document.createElement("a");
+          link.href = `https://github.com/HienNguyen174/${agent.key}-survival-agent/commit/${commit}`;
+          link.textContent = commit.slice(0, 7);
+          handoff.appendChild(link);
+        } else handoff.append(commit.slice(0, 7) + " · còn trên máy");
+      }
       n.logs.textContent = (agent.logs || []).join("\\n") || "Chưa có log.";
       if (agent.screenshot && agent.screen_version !== n.version) {
         n.version = agent.screen_version;
@@ -759,7 +795,9 @@ ARENA_HTML = """<!doctype html>
             approvals.appendChild(box);
           }
         }
-        if (!approvals.childElementCount) approvals.textContent = "Chưa có yêu cầu cụ thể từ agent.";
+        const pending = approvals.childElementCount;
+        jump.textContent = pending ? `Tới việc cần tôi (${pending})` : "Tới việc cần tôi";
+        if (!pending) approvals.textContent = "Chưa có yêu cầu cụ thể từ agent.";
         const root = document.getElementById("opportunities");
         root.replaceChildren();
         for (const agent of data.agents) {
