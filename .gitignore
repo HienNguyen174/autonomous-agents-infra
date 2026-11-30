@@ -16,6 +16,7 @@ arena-data/
 __pycache__/
 *.pyc
 *.log
+.github_sync.lock
 *.bak
 *.bak[0-9]*
 vault_cleanup_report.json
